@@ -1,0 +1,35 @@
+import { Hono } from 'hono'
+import type { AppEnv } from '../app-types'
+import { homeExists, insertHome } from '../db/homes'
+import { insertMember } from '../db/members'
+import { toHomeDto, toMemberDto } from '../db/types'
+import { notFound } from '../lib/errors'
+import { newId } from '../lib/ids'
+import { nowIso } from '../lib/time'
+import { createHomeBody, createMemberBody, parseJsonBody } from '../lib/validation'
+
+export const homesRoutes = new Hono<AppEnv>()
+
+homesRoutes.post('/homes', async (c) => {
+  const body = await parseJsonBody(c, createHomeBody)
+  const home = await insertHome(c.env.DB, { id: newId(), name: body.name, createdAt: nowIso() })
+  return c.json(toHomeDto(home), 201)
+})
+
+homesRoutes.post('/homes/:homeId/members', async (c) => {
+  const homeId = c.req.param('homeId')
+
+  // Check order: the resource in the URL first (404), then the body (400 / 422).
+  if (!(await homeExists(c.env.DB, homeId))) throw notFound('Home not found')
+  const body = await parseJsonBody(c, createMemberBody)
+
+  const member = await insertMember(c.env.DB, {
+    id: newId(),
+    homeId,
+    name: body.name,
+    createdAt: nowIso(),
+  })
+  // The insert itself also checks the home, so this stays correct without the check above.
+  if (!member) throw notFound('Home not found')
+  return c.json(toMemberDto(member), 201)
+})

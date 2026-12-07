@@ -2,10 +2,12 @@ import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { AppEnv } from './app-types'
 import { HttpError } from './lib/errors'
+import { homesRoutes } from './routes/homes'
 
 const app = new Hono<AppEnv>().basePath('/api')
 
 app.get('/health', (c) => c.json({ status: 'ok' }))
+app.route('/', homesRoutes)
 
 // Every error response is JSON: { "error": "message" }.
 app.notFound((c) => c.json({ error: 'Not found' }, 404))
