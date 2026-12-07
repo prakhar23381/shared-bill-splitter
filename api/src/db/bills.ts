@@ -31,3 +31,11 @@ export async function insertBillWithShares(db: D1Database, bill: NewBill): Promi
 
   await db.batch([insertBill, ...insertShares])
 }
+
+export async function billExists(db: D1Database, billId: string): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT 1 AS found FROM bills WHERE id = ?1')
+    .bind(billId)
+    .first<{ found: number }>()
+  return row !== null
+}
