@@ -1,8 +1,8 @@
 import { Hono } from 'hono'
 import type { AppEnv } from '../app-types'
 import { getBalances } from '../db/balances'
-import { homeExists, insertHome } from '../db/homes'
-import { insertMember } from '../db/members'
+import { getHome, homeExists, insertHome } from '../db/homes'
+import { insertMember, listMembers } from '../db/members'
 import { toBalanceDto, toHomeDto, toMemberDto } from '../db/types'
 import { notFound } from '../lib/errors'
 import { newId } from '../lib/ids'
@@ -33,6 +33,15 @@ homesRoutes.post('/homes/:homeId/members', async (c) => {
   // The insert itself also checks the home, so this stays correct without the check above.
   if (!member) throw notFound('Home not found')
   return c.json(toMemberDto(member), 201)
+})
+
+homesRoutes.get('/homes/:homeId', async (c) => {
+  const homeId = c.req.param('homeId')
+  const home = await getHome(c.env.DB, homeId)
+  if (!home) throw notFound('Home not found')
+
+  const members = await listMembers(c.env.DB, homeId)
+  return c.json({ ...toHomeDto(home), members: members.map(toMemberDto) })
 })
 
 homesRoutes.get('/homes/:homeId/balances', async (c) => {

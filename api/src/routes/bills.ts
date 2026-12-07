@@ -1,9 +1,9 @@
 import { Hono } from 'hono'
 import type { AppEnv } from '../app-types'
-import { insertBillWithShares } from '../db/bills'
+import { insertBillWithShares, listBillsWithShares } from '../db/bills'
 import { homeExists } from '../db/homes'
 import { listMembers } from '../db/members'
-import type { BillDto } from '../db/types'
+import { type BillDto, type ShareDto, toBillDto, toShareDto } from '../db/types'
 import { splitCents } from '../domain/split'
 import { notFound, unprocessable } from '../lib/errors'
 import { newId } from '../lib/ids'
@@ -50,4 +50,20 @@ billsRoutes.post('/homes/:homeId/bills', async (c) => {
     shares: shares.map((share) => ({ ...share, paidAt: null })),
   }
   return c.json(response, 201)
+})
+
+billsRoutes.get('/homes/:homeId/bills', async (c) => {
+  const homeId = c.req.param('homeId')
+  if (!(await homeExists(c.env.DB, homeId))) throw notFound('Home not found')
+
+  const { bills, shares } = await listBillsWithShares(c.env.DB, homeId)
+
+  const sharesByBill = new Map<string, ShareDto[]>()
+  for (const share of shares) {
+    const list = sharesByBill.get(share.bill_id) ?? []
+    list.push(toShareDto(share))
+    sharesByBill.set(share.bill_id, list)
+  }
+
+  return c.json({ bills: bills.map((bill) => toBillDto(bill, sharesByBill.get(bill.id) ?? [])) })
 })

@@ -1,3 +1,5 @@
+import type { BillRow, ShareRow } from './types'
+
 export interface NewBill {
   id: string
   homeId: string
@@ -38,4 +40,39 @@ export async function billExists(db: D1Database, billId: string): Promise<boolea
     .bind(billId)
     .first<{ found: number }>()
   return row !== null
+}
+
+/**
+ * All bills of a home (newest first) and all their shares, in two queries instead of
+ * one query per bill. Shares come back in member order, so each bill's list is too.
+ *
+ * Bills are read first on purpose: a bill and its shares are written in one batch, so any
+ * bill we have read already has all of its shares in the table for the second query.
+ */
+export async function listBillsWithShares(
+  db: D1Database,
+  homeId: string,
+): Promise<{ bills: BillRow[]; shares: ShareRow[] }> {
+  const bills = await db
+    .prepare(
+      `SELECT id, home_id, title, total_cents, created_at
+         FROM bills
+        WHERE home_id = ?1
+        ORDER BY created_at DESC, rowid DESC`,
+    )
+    .bind(homeId)
+    .all<BillRow>()
+
+  const shares = await db
+    .prepare(
+      `SELECT s.id, s.bill_id, s.member_id, s.amount_cents, s.paid_at
+         FROM shares s
+         JOIN members m ON m.id = s.member_id
+        WHERE s.home_id = ?1
+        ORDER BY m.position`,
+    )
+    .bind(homeId)
+    .all<ShareRow>()
+
+  return { bills: bills.results, shares: shares.results }
 }

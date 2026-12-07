@@ -23,3 +23,10 @@ export async function homeExists(db: D1Database, homeId: string): Promise<boolea
     .first<{ found: number }>()
   return row !== null
 }
+
+export async function getHome(db: D1Database, homeId: string): Promise<HomeRow | null> {
+  return db
+    .prepare('SELECT id, name, created_at FROM homes WHERE id = ?1')
+    .bind(homeId)
+    .first<HomeRow>()
+}
