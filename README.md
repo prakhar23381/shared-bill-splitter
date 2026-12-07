@@ -1,4 +1,94 @@
-# SDE Intern Assignment: Shared Bill Splitter
+# Shared Bill Splitter
+
+A bill splitter for a shared home: create a home, add members, add a bill that is split to the cent, and let each member pay their share.
+
+**Video walkthrough:** _link to be added_
+
+```bash
+pnpm install
+pnpm dev          # api on :8787, web on http://localhost:5173
+pnpm test         # API tests (visible + extra), run inside the Workers runtime
+pnpm test:web     # web unit tests (money parsing, API client failure handling)
+pnpm check && pnpm typecheck && pnpm build
+```
+
+## Architecture
+
+```
+React + TanStack Router + TanStack Query   (web/)
+  └─ lib/api.ts: one fetch wrapper → timeout, safe JSON parse, zod-checked responses, ApiError
+        │  /api/*  (Vite dev proxy)
+Hono on Cloudflare Workers                 (api/)
+  ├─ routes/   HTTP only: params, validation, status codes
+  ├─ domain/   splitCents(): pure, no I/O
+  └─ db/       every SQL statement, typed rows → JSON shapes
+        │
+Cloudflare D1 (SQLite)                     (api/migrations/0001_init.sql)
+  └─ named constraints reject bad data even if the code has a bug
+```
+
+**Data flow of a bill:** `POST /api/homes/:homeId/bills` → 404 if the home is missing → zod checks the body (400 bad JSON, 422 bad values) → members are read in the order they were added → 422 if there are none → `splitCents` → bill and shares are written in **one D1 batch** (a transaction: all rows or none) → 201.
+
+**Data flow of a payment:** the page generates an `Idempotency-Key` → `POST /api/bills/:billId/shares/:shareId/pay` → one conditional `UPDATE … WHERE paid_at IS NULL RETURNING` → 200, or, if it did not win, re-read: same key → the stored result again (200), other key → 409, missing → 404 → the page updates that share and refetches balances.
+
+## Decisions
+
+1. **Paying a share is one conditional `UPDATE`, not read-then-write.** D1 has no interactive transactions, so `UPDATE shares SET paid_at = ?, payment_key = ? WHERE id = ? AND bill_id = ? AND paid_at IS NULL RETURNING …` lets SQLite pick exactly one winner when two requests race. A request that did not win re-reads the row: same `Idempotency-Key` → the stored result (same `paidAt`), different key → 409. `api/test/shares-race.test.ts` forces the worst interleaving (both requests read "unpaid" first) and fails for a read-then-write version. The HTTP concurrency tests alone did not catch that bug locally, because the gap between two local D1 calls is too small.
+2. **The idempotency key is stored on the share row and scoped per share.** A share can be paid once, so there is exactly one successful key per share. A separate idempotency table would add a write and a join for no benefit here. Trade-off: failed attempts are not remembered. That is safe because a failed payment changes nothing. The web page reuses the same key when the user retries after a timeout or 5xx, so a lost response turns into a 200 replay, not a 409 or a double payment.
+3. **Member order is an explicit `position` column with `UNIQUE (home_id, position)`, assigned inside the insert.** The "extra cents go to the first members" rule depends on the order members were added. Timestamps can tie and `rowid` order is an implementation detail. `INSERT … SELECT MAX(position) + 1 … FROM homes WHERE id = ?` also makes "home not found" and "append to the end" one atomic statement.
+
+Smaller choices: status codes are 400 for unreadable JSON or a missing key, 422 for readable but invalid input, 404 is checked before the body (the URL names the resource), and every error is `{ "error": string }`, including unknown routes and 500s. The payment UI is not optimistic: a share only shows as paid after the server confirms.
+
+## API
+
+| Method & path                                                     | Success                       | Errors                                    |
+| ----------------------------------------------------------------- | ----------------------------- | ----------------------------------------- |
+| `POST /api/homes` `{ name }`                                      | 201 `{ id, name }`            | 400, 422                                  |
+| `POST /api/homes/:homeId/members` `{ name }`                      | 201 `{ id, homeId, name }`    | 400, 404, 422                             |
+| `POST /api/homes/:homeId/bills` `{ title, totalCents }`           | 201 bill with `shares`        | 400, 404, 422 (amount, title, no members) |
+| `POST /api/bills/:billId/shares/:shareId/pay` + `Idempotency-Key` | 200 share                     | 400, 404, 409                             |
+| `GET /api/homes/:homeId/balances`                                 | 200 `{ balances }`            | 404                                       |
+| `GET /api/homes/:homeId` (extra, for the page)                    | 200 `{ id, name, members }`   | 404                                       |
+| `GET /api/homes/:homeId/bills` (extra, for the page)              | 200 `{ bills }`, newest first | 404                                       |
+
+## Database constraints
+
+All in `api/migrations/0001_init.sql`, each named:
+
+| Constraint                                                                | Stops                                                                                        |
+| ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `members_home_fk`, `bills_home_fk`                                        | Members or bills of a home that does not exist                                               |
+| `shares_bill_same_home_fk`, `shares_member_same_home_fk`                  | A share linking a bill of one home to a member of another (composite FKs on `(id, home_id)`) |
+| `bills_total_positive_integer`                                            | Totals that are 0, negative, fractional or text (`typeof(total_cents) = 'integer'`)          |
+| `shares_amount_non_negative_integer`                                      | Negative or fractional shares (0 is allowed: 2 cents / 3 members = 1, 1, 0)                  |
+| `shares_bill_member_unique`                                               | Charging a member twice for one bill                                                         |
+| `members_home_position_unique`                                            | Two members in the same order slot, which would make the cent rule ambiguous                 |
+| `shares_paid_state_consistent`                                            | A paid share without the key that paid it, or a key without `paid_at`                        |
+| `homes_name_not_blank`, `members_name_not_blank`, `bills_title_not_blank` | Blank or oversized text                                                                      |
+
+What the schema cannot express: "shares add up to the total" is a cross-row rule. It is guaranteed by `splitCents` (floor plus the remainder, integers only), by the single batch write, and by tests. `api/test/schema.test.ts` writes bad rows directly to D1 to prove each constraint fires.
+
+## The required cases
+
+| Case                          | Handling                                                                                                                                          | Tests                                                         |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Home with no members          | 422 before any write; balances answer `[]`                                                                                                        | `bills-edge-cases`, `read-endpoints`                          |
+| Amount 0, negative, not whole | zod `z.int().positive()` (safe integers only) → 422; DB `CHECK` as backstop; the form parses dollars as text, never `parseFloat * 100`            | `bills.test`, `bills-edge-cases`, `schema.test`, `money.test` |
+| Amount does not divide evenly | Remainder cents one each to the earliest members                                                                                                  | `split.test`, `bills-edge-cases`                              |
+| Same payment twice            | Stored key → same 200 response, paid once                                                                                                         | `payments.test`, `payments-edge-cases`                        |
+| Two payments at once          | Conditional `UPDATE`; loser gets 409 or the replay                                                                                                | `shares-race`, `payments-edge-cases`                          |
+| Bill or share does not exist  | 404 "Bill not found" / "Share not found"; a share under the wrong bill is 404                                                                     | `payments-edge-cases`                                         |
+| API 500 or slow               | 10 s timeout, non-JSON bodies handled, responses checked by zod, per-section error states with retry, "server is slow" hint, route error boundary | `web/src/lib/api.test.ts`, manual QA                          |
+
+## AI usage
+
+Claude Code was used for planning, code and tests. [`AI_LOG.md`](AI_LOG.md) records what it produced and what I changed or checked by hand.
+
+---
+
+# Original assignment
+
+## SDE Intern Assignment: Shared Bill Splitter
 
 Welcome. In this assignment you build a small bill splitter for a shared home. It has two parts:
 
